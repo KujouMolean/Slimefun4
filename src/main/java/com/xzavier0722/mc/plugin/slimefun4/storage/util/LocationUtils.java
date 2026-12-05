@@ -1,12 +1,23 @@
 package com.xzavier0722.mc.plugin.slimefun4.storage.util;
 
 import city.norain.slimefun4.SlimefunExtended;
+import com.google.common.cache.Cache;
+import com.google.common.cache.CacheBuilder;
 import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
 import org.bukkit.World;
 
 public class LocationUtils {
+    /**
+     * toLocation 解析结果复用缓存：同一位置 key 反复解析时直接返回共享实例，
+     * 免去 substring/parseInt/getWorld/构造开销。返回的 Location 为共享只读实例，
+     * 调用方不得修改。世界未加载（getWorld 为 null）的结果不入缓存，
+     * 待世界加载后可重新解析；世界卸载时由 {@link #invalidateWorld(String)} 清除。
+     */
+    private static final Cache<String, Location> LOCATION_CACHE =
+            CacheBuilder.newBuilder().maximumSize(262144).concurrencyLevel(16).build();
+
     /**
      * 将 {@link Location} 转换为数据库中使用的
      * 标准格式位置信息
@@ -38,19 +49,38 @@ public class LocationUtils {
             return null;
         }
 
+        Location cached = LOCATION_CACHE.getIfPresent(lKey);
+        if (cached != null) {
+            return cached;
+        }
+
         try {
             int semicolon = lKey.indexOf(';');
             int colon1 = lKey.indexOf(':', semicolon + 1);
             int colon2 = lKey.indexOf(':', colon1 + 1);
 
-            return new Location(
+            Location location = new Location(
                     Bukkit.getWorld(lKey.substring(0, semicolon)),
                     Integer.parseInt(lKey.substring(semicolon + 1, colon1)),
                     Integer.parseInt(lKey.substring(colon1 + 1, colon2)),
                     Integer.parseInt(lKey.substring(colon2 + 1)));
+            if (location.getWorld() != null) {
+                LOCATION_CACHE.put(lKey, location);
+            }
+            return location;
         } catch (Exception e) {
             throw new RuntimeException("Unable to parse location [" + lKey + "]", e);
         }
+    }
+
+    /**
+     * 世界卸载时清除该世界的全部位置缓存，避免缓存持有已卸载世界的引用。
+     *
+     * @param worldName 卸载的世界名
+     */
+    public static void invalidateWorld(String worldName) {
+        String prefix = worldName + ";";
+        LOCATION_CACHE.asMap().keySet().removeIf(key -> key.startsWith(prefix));
     }
 
     public static boolean isSameChunk(Chunk c1, Chunk c2) {

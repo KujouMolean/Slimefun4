@@ -1,5 +1,6 @@
 package com.xzavier0722.mc.plugin.slimefun4.storage.listener;
 
+import com.xzavier0722.mc.plugin.slimefun4.storage.util.LocationUtils;
 import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.Listener;
@@ -15,6 +16,7 @@ public class WorldListener implements Listener {
 
     @EventHandler
     public void onWorldUnload(WorldUnloadEvent e) {
+        LocationUtils.invalidateWorld(e.getWorld().getName());
         Slimefun.getDatabaseManager().getBlockDataController().unloadWorldCache(e.getWorld());
     }
 }

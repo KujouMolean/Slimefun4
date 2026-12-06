@@ -139,6 +139,25 @@ public class BlockDataController extends ADataController {
         super.init(dataAdapter, maxReadThread, maxWriteThread);
         this.chunkDataLoadMode = Slimefun.getDatabaseManager().getChunkDataLoadMode();
         initLoadData();
+        initChunksWithData();
+    }
+
+    /**
+     * 从数据库初始化存在粘液数据的区块键集合
+     */
+    private void initChunksWithData() {
+        scheduleReadTask(() -> {
+            var key = new RecordKey(DataScope.CHUNK_DATA);
+            key.addField(FieldKey.CHUNK);
+            getData(key, true).forEach(data -> chunksWithData.add(data.get(FieldKey.CHUNK)));
+
+            key = new RecordKey(DataScope.BLOCK_RECORD);
+            key.addField(FieldKey.CHUNK);
+            getData(key, true).forEach(data -> chunksWithData.add(data.get(FieldKey.CHUNK)));
+
+            chunksWithDataReady = true;
+            logger.log(Level.INFO, "粘液数据区块索引加载完成, 共 {0} 个区块", chunksWithData.size());
+        });
     }
 
     /**
@@ -257,6 +276,7 @@ public class BlockDataController extends ADataController {
         }
 
         var re = getChunkDataCache(l.getChunk(), true).createBlockData(l, sfId);
+        chunksWithData.add(LocationUtils.getChunkKey(l));
         if (Slimefun.getRegistry().getTickerBlocks().contains(sfId)) {
             Slimefun.getTickerTask().enableTicker(l);
         }
@@ -323,6 +343,7 @@ public class BlockDataController extends ADataController {
         uniData.initTraits();
 
         loadedUniversalData.put(uuid, uniData);
+        chunksWithData.add(LocationUtils.getChunkKey(l));
 
         var preset = UniversalMenuPreset.getPreset(sfId);
         if (preset != null) {
@@ -357,6 +378,7 @@ public class BlockDataController extends ADataController {
 
         var scopeKey = new LocationKey(DataScope.NONE, l);
         removeDelayedDataUpdates(scopeKey); // Shouldn't have.. But for safe..
+        chunksWithData.add(LocationUtils.getChunkKey(l));
         scheduleWriteTask(scopeKey, key, data, true);
     }
 
@@ -759,6 +781,7 @@ public class BlockDataController extends ADataController {
             }
 
             chunkData.addBlockCacheInternal(newBlockData, true);
+            chunksWithData.add(chunkData.getKey());
 
             if (menu != null) {
                 newBlockData.setBlockMenu(new BlockMenu(menu.getPreset(), target, menu.getInventory()));
@@ -809,6 +832,7 @@ public class BlockDataController extends ADataController {
 
         try {
             uniData.setLastPresent(target);
+            chunksWithData.add(LocationUtils.getChunkKey(target));
 
             Slimefun.getBlockDataService()
                     .updateUniversalDataUUID(
@@ -860,6 +884,13 @@ public class BlockDataController extends ADataController {
             }
 
             if (chunkData.isDataLoaded()) {
+                return;
+            }
+
+            // 数据库中不存在该区块的数据时，跳过查询
+            if (chunksWithDataReady && !chunksWithData.contains(chunkData.getKey())) {
+                chunkData.setIsDataLoaded(true);
+                com.molean.folia.adapter.Folia.getPluginManager().ce(new SlimefunChunkDataLoadEvent(chunkData));
                 return;
             }
         }
@@ -1150,6 +1181,11 @@ public class BlockDataController extends ADataController {
                 if (ubd.hasTrait(UniversalDataTrait.BLOCK)) {
                     var sfItem = SlimefunItem.getById(ubd.getSfId());
 
+                    if (ubd.getLastPresent() != null) {
+                        chunksWithData.add(
+                                LocationUtils.getChunkKey(ubd.getLastPresent().toLocation()));
+                    }
+
                     if (ubd.getLastPresent() != null && sfItem != null && sfItem.isTicking()) {
                         Slimefun.getTickerTask()
                                 .enableTicker(ubd.getLastPresent().toLocation(), ubd.getUUID());
@@ -1361,6 +1397,7 @@ public class BlockDataController extends ADataController {
         if (cache != null && cache.isDataLoaded()) {
             cache.getAllBlockData().forEach(this::clearBlockCacheAndTasks);
         }
+        chunksWithData.remove(cKey);
         deleteChunkAndBlockDataDirectly(cKey);
     }
 
@@ -1622,6 +1659,8 @@ public class BlockDataController extends ADataController {
         var reqKey = new RecordKey(DataScope.CHUNK_DATA);
         reqKey.addCondition(FieldKey.CHUNK, chunkData.getKey());
         reqKey.addCondition(FieldKey.DATA_KEY, key);
+
+        chunksWithData.add(chunkData.getKey());
 
         if (enableDelayedSaving) {
             scheduleDelayedUpdateTask(

@@ -233,8 +233,10 @@ public class BlockDataController extends ADataController {
     }
 
     private void removeDelayedWriteTask(LinkedKey key, DelayedTask task) {
-        if (delayedWriteTasks.remove(key, task)) {
-            unindexDelayedTask(key);
+        synchronized (delayedWriteTasks) {
+            if (delayedWriteTasks.remove(key, task)) {
+                unindexDelayedTask(key);
+            }
         }
     }
 
@@ -1572,8 +1574,10 @@ public class BlockDataController extends ADataController {
         loadedChunk.clear();
         loadedUniversalData.clear();
         invSnapshots.clear();
-        delayedWriteTasks.clear();
-        delayedWriteTaskIndex.clear();
+        synchronized (delayedWriteTasks) {
+            delayedWriteTasks.clear();
+            delayedWriteTaskIndex.clear();
+        }
     }
 
     void scheduleDelayedBlockDataUpdate(SlimefunBlockData blockData, String key) {
@@ -1607,22 +1611,26 @@ public class BlockDataController extends ADataController {
     }
 
     private void removeDelayedDataUpdates(ScopeKey scopeKey) {
-        var keys = delayedWriteTaskIndex.remove(scopeKey);
-        if (keys != null) {
-            keys.forEach(delayedWriteTasks::remove);
+        synchronized (delayedWriteTasks) {
+            var keys = delayedWriteTaskIndex.remove(scopeKey);
+            if (keys != null) {
+                keys.forEach(delayedWriteTasks::remove);
+            }
         }
     }
 
     private void executeDelayedDataUpdates(ScopeKey scopeKey) {
-        var keys = delayedWriteTaskIndex.remove(scopeKey);
-        if (keys == null) {
-            return;
-        }
         Set<DelayedTask> tasks = new HashSet<>();
-        for (var key : keys) {
-            var task = delayedWriteTasks.remove(key);
-            if (task != null) {
-                tasks.add(task);
+        synchronized (delayedWriteTasks) {
+            var keys = delayedWriteTaskIndex.remove(scopeKey);
+            if (keys == null) {
+                return;
+            }
+            for (var key : keys) {
+                var task = delayedWriteTasks.remove(key);
+                if (task != null) {
+                    tasks.add(task);
+                }
             }
         }
         tasks.forEach(DelayedTask::runUnsafely);
@@ -1672,14 +1680,17 @@ public class BlockDataController extends ADataController {
     }
 
     private void scheduleDelayedUpdateTask(LinkedKey key, Runnable run) {
-        delayedWriteTasks.compute(key, (k, existing) -> {
-            if (existing != null && !existing.isExecuted()) {
-                existing.setRunAfter(delayedSecond, TimeUnit.SECONDS);
-                return existing;
-            }
-            return new DelayedTask(delayedSecond, TimeUnit.SECONDS, run);
-        });
-        indexDelayedTask(key);
+        // 任务和父键索引必须一起发布，避免完成回调移除并发加入任务的索引。
+        synchronized (delayedWriteTasks) {
+            delayedWriteTasks.compute(key, (k, existing) -> {
+                if (existing != null && !existing.isExecuted()) {
+                    existing.setRunAfter(delayedSecond, TimeUnit.SECONDS);
+                    return existing;
+                }
+                return new DelayedTask(delayedSecond, TimeUnit.SECONDS, run);
+            });
+            indexDelayedTask(key);
+        }
     }
 
     private void scheduleChunkDataUpdate(ScopeKey scopeKey, RecordKey reqKey, String cKey, String key, String val) {
@@ -1696,9 +1707,12 @@ public class BlockDataController extends ADataController {
     }
 
     private void executeAllDelayedTasks() {
-        Set<DelayedTask> tasks = new HashSet<>(delayedWriteTasks.values());
-        delayedWriteTasks.clear();
-        delayedWriteTaskIndex.clear();
+        Set<DelayedTask> tasks;
+        synchronized (delayedWriteTasks) {
+            tasks = new HashSet<>(delayedWriteTasks.values());
+            delayedWriteTasks.clear();
+            delayedWriteTaskIndex.clear();
+        }
         tasks.forEach(DelayedTask::runUnsafely);
     }
 

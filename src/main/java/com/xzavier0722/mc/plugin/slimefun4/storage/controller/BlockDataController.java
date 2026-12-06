@@ -64,9 +64,28 @@ public class BlockDataController extends ADataController {
      */
     private final Map<LinkedKey, DelayedTask> delayedWriteTasks;
     /**
+     * 延迟写数据任务的父键索引
+     * <p>
+     * 以父 {@link ScopeKey}（区块/位置/UUID）索引任务键，避免按作用域取出任务时全表扫描
+     */
+    private final Map<ScopeKey, Set<LinkedKey>> delayedWriteTaskIndex;
+    /**
      * 区块数据缓存
      */
     private final Map<String, SlimefunChunkData> loadedChunk;
+    /**
+     * 数据库中存在粘液数据的区块键集合
+     * <p>
+     * 覆盖方块记录、区块数据与通用方块数据，
+     * 用于区块加载时对无数据区块跳过数据库查询
+     */
+    private final Set<String> chunksWithData;
+    /**
+     * {@link #chunksWithData} 是否已完成数据库初始化
+     * <p>
+     * 初始化完成前按未命中处理，保证数据完整加载
+     */
+    private volatile boolean chunksWithDataReady = false;
     /**
      * 通用数据缓存
      */
@@ -99,8 +118,10 @@ public class BlockDataController extends ADataController {
      */
     BlockDataController() {
         super(DataType.BLOCK_STORAGE);
-        delayedWriteTasks = java.util.Collections.synchronizedMap(new HashMap<>());
+        delayedWriteTasks = new ConcurrentHashMap<>();
+        delayedWriteTaskIndex = new ConcurrentHashMap<>();
         loadedChunk = new ConcurrentHashMap<>();
+        chunksWithData = ConcurrentHashMap.newKeySet();
         loadedUniversalData = new ConcurrentHashMap<>();
         invSnapshots = new ConcurrentHashMap<>();
         lock = new ScopedLock();
@@ -189,15 +210,26 @@ public class BlockDataController extends ADataController {
     }
 
     private Map<LinkedKey, DelayedTask> getDelayedWriteTaskSnapshot() {
-        synchronized (delayedWriteTasks) {
-            return new HashMap<>(delayedWriteTasks);
-        }
+        return new HashMap<>(delayedWriteTasks);
     }
 
     private void removeDelayedWriteTask(LinkedKey key, DelayedTask task) {
-        synchronized (delayedWriteTasks) {
-            delayedWriteTasks.remove(key, task);
+        if (delayedWriteTasks.remove(key, task)) {
+            unindexDelayedTask(key);
         }
+    }
+
+    private void indexDelayedTask(LinkedKey key) {
+        delayedWriteTaskIndex
+                .computeIfAbsent(key.getParent(), k -> ConcurrentHashMap.newKeySet())
+                .add(key);
+    }
+
+    private void unindexDelayedTask(LinkedKey key) {
+        delayedWriteTaskIndex.computeIfPresent(key.getParent(), (k, keys) -> {
+            keys.remove(key);
+            return keys.isEmpty() ? null : keys;
+        });
     }
 
     public boolean isDelayedSavingEnabled() {
@@ -740,16 +772,7 @@ public class BlockDataController extends ADataController {
             data.put(FieldKey.CHUNK, chunkData.getKey());
             data.put(FieldKey.SLIMEFUN_ID, blockData.getSfId());
             var scopeKey = new LocationKey(DataScope.NONE, blockData.getLocation());
-            synchronized (delayedWriteTasks) {
-                var it = delayedWriteTasks.entrySet().iterator();
-                while (it.hasNext()) {
-                    var next = it.next();
-                    if (scopeKey.equals(next.getKey().getParent())) {
-                        next.getValue().runUnsafely();
-                        it.remove();
-                    }
-                }
-            }
+            executeDelayedDataUpdates(scopeKey);
 
             scheduleWriteTask(scopeKey, key, data, true);
 
@@ -1513,6 +1536,7 @@ public class BlockDataController extends ADataController {
         loadedUniversalData.clear();
         invSnapshots.clear();
         delayedWriteTasks.clear();
+        delayedWriteTaskIndex.clear();
     }
 
     void scheduleDelayedBlockDataUpdate(SlimefunBlockData blockData, String key) {
@@ -1546,24 +1570,23 @@ public class BlockDataController extends ADataController {
     }
 
     private void removeDelayedDataUpdates(ScopeKey scopeKey) {
-        synchronized (delayedWriteTasks) {
-            delayedWriteTasks
-                    .entrySet()
-                    .removeIf(each -> scopeKey.equals(each.getKey().getParent()));
+        var keys = delayedWriteTaskIndex.remove(scopeKey);
+        if (keys != null) {
+            keys.forEach(delayedWriteTasks::remove);
         }
     }
 
     private void executeDelayedDataUpdates(ScopeKey scopeKey) {
+        var keys = delayedWriteTaskIndex.remove(scopeKey);
+        if (keys == null) {
+            return;
+        }
         Set<DelayedTask> tasks = new HashSet<>();
-        synchronized (delayedWriteTasks) {
-            delayedWriteTasks.entrySet().removeIf(entry -> {
-                if (scopeKey.equals(entry.getKey().getParent())) {
-                    tasks.add(entry.getValue());
-                    return true;
-                }
-
-                return false;
-            });
+        for (var key : keys) {
+            var task = delayedWriteTasks.remove(key);
+            if (task != null) {
+                tasks.add(task);
+            }
         }
         tasks.forEach(DelayedTask::runUnsafely);
     }
@@ -1610,17 +1633,14 @@ public class BlockDataController extends ADataController {
     }
 
     private void scheduleDelayedUpdateTask(LinkedKey key, Runnable run) {
-        synchronized (delayedWriteTasks) {
-            var task = delayedWriteTasks.get(key);
-
-            if (task != null && !task.isExecuted()) {
-                task.setRunAfter(delayedSecond, TimeUnit.SECONDS);
-                return;
+        delayedWriteTasks.compute(key, (k, existing) -> {
+            if (existing != null && !existing.isExecuted()) {
+                existing.setRunAfter(delayedSecond, TimeUnit.SECONDS);
+                return existing;
             }
-
-            task = new DelayedTask(delayedSecond, TimeUnit.SECONDS, run);
-            delayedWriteTasks.put(key, task);
-        }
+            return new DelayedTask(delayedSecond, TimeUnit.SECONDS, run);
+        });
+        indexDelayedTask(key);
     }
 
     private void scheduleChunkDataUpdate(ScopeKey scopeKey, RecordKey reqKey, String cKey, String key, String val) {
@@ -1637,11 +1657,9 @@ public class BlockDataController extends ADataController {
     }
 
     private void executeAllDelayedTasks() {
-        Set<DelayedTask> tasks;
-        synchronized (delayedWriteTasks) {
-            tasks = new HashSet<>(delayedWriteTasks.values());
-            delayedWriteTasks.clear();
-        }
+        Set<DelayedTask> tasks = new HashSet<>(delayedWriteTasks.values());
+        delayedWriteTasks.clear();
+        delayedWriteTaskIndex.clear();
         tasks.forEach(DelayedTask::runUnsafely);
     }
 

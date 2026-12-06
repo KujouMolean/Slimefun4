@@ -10,13 +10,14 @@ import org.bukkit.World;
 
 public class LocationUtils {
     /**
-     * toLocation 解析结果复用缓存：同一位置 key 反复解析时直接返回共享实例，
-     * 免去 substring/parseInt/getWorld/构造开销。返回的 Location 为共享只读实例，
-     * 调用方不得修改。世界未加载（getWorld 为 null）的结果不入缓存，
-     * 待世界加载后可重新解析；世界卸载时由 {@link #invalidateWorld(String)} 清除。
+     * 缓存位置字符串的解析结果，不持有 World 或可变 Location。
+     * 每次转换都解析当前已加载的世界并创建独立 Location，避免世界重载后引用失效，
+     * 或调用方修改位置污染后续查询。
      */
-    private static final Cache<String, Location> LOCATION_CACHE =
+    private static final Cache<String, ParsedLocation> LOCATION_CACHE =
             CacheBuilder.newBuilder().maximumSize(262144).concurrencyLevel(16).build();
+
+    private record ParsedLocation(String worldName, int x, int y, int z) {}
 
     /**
      * 将 {@link Location} 转换为数据库中使用的
@@ -49,32 +50,28 @@ public class LocationUtils {
             return null;
         }
 
-        Location cached = LOCATION_CACHE.getIfPresent(lKey);
-        if (cached != null) {
-            return cached;
-        }
-
         try {
-            int semicolon = lKey.indexOf(';');
-            int colon1 = lKey.indexOf(':', semicolon + 1);
-            int colon2 = lKey.indexOf(':', colon1 + 1);
+            ParsedLocation parsed = LOCATION_CACHE.getIfPresent(lKey);
+            if (parsed == null) {
+                int semicolon = lKey.indexOf(';');
+                int colon1 = lKey.indexOf(':', semicolon + 1);
+                int colon2 = lKey.indexOf(':', colon1 + 1);
 
-            Location location = new Location(
-                    Bukkit.getWorld(lKey.substring(0, semicolon)),
-                    Integer.parseInt(lKey.substring(semicolon + 1, colon1)),
-                    Integer.parseInt(lKey.substring(colon1 + 1, colon2)),
-                    Integer.parseInt(lKey.substring(colon2 + 1)));
-            if (location.getWorld() != null) {
-                LOCATION_CACHE.put(lKey, location);
+                parsed = new ParsedLocation(
+                        lKey.substring(0, semicolon),
+                        Integer.parseInt(lKey.substring(semicolon + 1, colon1)),
+                        Integer.parseInt(lKey.substring(colon1 + 1, colon2)),
+                        Integer.parseInt(lKey.substring(colon2 + 1)));
+                LOCATION_CACHE.put(lKey, parsed);
             }
-            return location;
+            return new Location(Bukkit.getWorld(parsed.worldName()), parsed.x(), parsed.y(), parsed.z());
         } catch (Exception e) {
             throw new RuntimeException("Unable to parse location [" + lKey + "]", e);
         }
     }
 
     /**
-     * 世界卸载时清除该世界的全部位置缓存，避免缓存持有已卸载世界的引用。
+     * 清除指定世界的位置解析缓存。
      *
      * @param worldName 卸载的世界名
      */

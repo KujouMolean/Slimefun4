@@ -1,5 +1,6 @@
 package io.github.thebusybiscuit.slimefun4.implementation.tasks;
 
+import com.molean.folia.adapter.Folia;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.ASlimefunDataContainer;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunUniversalData;
@@ -11,6 +12,7 @@ import io.github.thebusybiscuit.slimefun4.api.ErrorReport;
 import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
 import io.github.thebusybiscuit.slimefun4.core.ticker.TickLocation;
 import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.Map;
@@ -27,6 +29,7 @@ import me.mrCookieSlime.Slimefun.Objects.handlers.BlockTicker;
 import org.apache.commons.lang.Validate;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
+import org.bukkit.World;
 import org.bukkit.scheduler.BukkitScheduler;
 
 /**
@@ -57,7 +60,7 @@ public class TickerTask implements Runnable {
     private final java.util.Set<BlockTicker> cycleTickers = ConcurrentHashMap.newKeySet();
     private final java.util.Set<ChunkPosition> pendingChunkSet = new java.util.HashSet<>();
     private final Map<ChunkPosition, java.util.ArrayDeque<TickLocation>> pendingLocations = new ConcurrentHashMap<>();
-    private final java.util.Set<ChunkPosition> runningChunks = ConcurrentHashMap.newKeySet();
+    private final Map<ChunkPosition, ChunkDispatch> runningChunks = new ConcurrentHashMap<>();
 
     /**
      * This Map tracks how many bugs have occurred in a given Location .
@@ -105,6 +108,7 @@ public class TickerTask implements Runnable {
         }
 
         try {
+            releaseFinishedChunks();
             Slimefun.getProfiler().start();
 
             // Run our ticker code
@@ -154,7 +158,8 @@ public class TickerTask implements Runnable {
             String worldKey = getWorldKey(world);
             long budget = getTickerBudgetNanos(world);
 
-            if (blockedWorlds.contains(worldKey) || !runningChunks.add(chunk)) {
+            ChunkDispatch dispatch = new ChunkDispatch(world);
+            if (blockedWorlds.contains(worldKey) || runningChunks.putIfAbsent(chunk, dispatch) != null) {
                 deferChunk(chunk, locations, remainingLocations);
                 continue;
             }
@@ -188,8 +193,12 @@ public class TickerTask implements Runnable {
 
                 if (!actions.isEmpty()) {
                     try {
-                        dispatchChunk(chunk, actions);
-                        scheduled = true;
+                        scheduled = dispatchChunk(chunk, actions, dispatch);
+                        if (!scheduled) {
+                            for (TickAction action : actions) {
+                                delayedLocations.add(action.tickLocation);
+                            }
+                        }
                     } catch (Exception | LinkageError x) {
                         for (TickAction action : actions) {
                             delayedLocations.add(action.tickLocation);
@@ -204,7 +213,7 @@ public class TickerTask implements Runnable {
                         .log(Level.SEVERE, x, () -> "An Exception has occurred while trying to resolve Chunk: " + chunk);
             } finally {
                 if (!scheduled) {
-                    runningChunks.remove(chunk);
+                    runningChunks.remove(chunk, dispatch);
                 }
             }
 
@@ -329,11 +338,39 @@ public class TickerTask implements Runnable {
         cycleTickers.clear();
     }
 
+    private void releaseFinishedChunks() {
+        for (Map.Entry<ChunkPosition, ChunkDispatch> entry : runningChunks.entrySet()) {
+            ScheduledTask task = entry.getValue().task;
+            if (task == null) {
+                // Submission may still be publishing the handle; it is not a completed dispatch.
+                continue;
+            }
+
+            ScheduledTask.ExecutionState state = task.getExecutionState();
+            if (state == ScheduledTask.ExecutionState.FINISHED || state == ScheduledTask.ExecutionState.CANCELLED) {
+                // An unloaded-chunk skip or cancellation can finish without invoking our callback.
+                runningChunks.remove(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    private static final class ChunkDispatch {
+        // ChunkPosition weakly references its world and uses its hash. Keep that key stable until cleanup.
+        private final World world;
+        private volatile ScheduledTask task;
+
+        private ChunkDispatch(World world) {
+            this.world = world;
+        }
+    }
+
     @ParametersAreNonnullByDefault
-    private void dispatchChunk(ChunkPosition chunk, java.util.List<TickAction> actions) {
+    private boolean dispatchChunk(ChunkPosition chunk, java.util.List<TickAction> actions, ChunkDispatch dispatch) {
         Location schedulerLocation = actions.get(0).location;
 
-        com.molean.folia.adapter.Folia.runSync(
+        dispatch.task = Folia.getScheduler().runTaskLater(
+                Slimefun.instance(),
+                schedulerLocation,
                 () -> {
                     long start = System.nanoTime();
                     try {
@@ -343,12 +380,16 @@ public class TickerTask implements Runnable {
                             }
                         }
                     } finally {
-                        long elapsed = System.nanoTime() - start;
-                        recordChunkCost(chunk, elapsed, actions.size());
-                        runningChunks.remove(chunk);
+                        try {
+                            long elapsed = System.nanoTime() - start;
+                            recordChunkCost(chunk, elapsed, actions.size());
+                        } finally {
+                            runningChunks.remove(chunk, dispatch);
+                        }
                     }
                 },
-                schedulerLocation);
+                1L);
+        return dispatch.task != null;
     }
 
     @Nullable private TickAction createTickAction(@Nonnull TickLocation tickLocation) {

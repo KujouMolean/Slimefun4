@@ -1,5 +1,7 @@
 package io.github.thebusybiscuit.slimefun4.core.services;
 
+import com.molean.isletopia.paper.island.Island;
+import com.molean.isletopia.paper.island.IslandManager;
 import io.github.bakedlibs.dough.collections.OptionalMap;
 import io.github.bakedlibs.dough.config.Config;
 import io.github.thebusybiscuit.slimefun4.api.MinecraftVersion;
@@ -31,9 +33,11 @@ public class PerWorldSettingsService {
 
     private final Slimefun plugin;
 
-    private final OptionalMap<UUID, Set<String>> disabledItems = new OptionalMap<>(HashMap::new);
-    private final Map<SlimefunAddon, Set<String>> disabledAddons = new HashMap<>();
-    private final Set<UUID> disabledWorlds = new HashSet<>();
+    private final OptionalMap<UUID, Set<String>> disabledItems =
+            new OptionalMap<>(() -> java.util.Collections.synchronizedMap(new HashMap<>()));
+    private final Map<SlimefunAddon, Set<String>> disabledAddons =
+            java.util.Collections.synchronizedMap(new HashMap<>());
+    private final Set<UUID> disabledWorlds = new java.util.concurrent.CopyOnWriteArraySet<>();
 
     public PerWorldSettingsService(@Nonnull Slimefun plugin) {
         this.plugin = plugin;
@@ -75,6 +79,12 @@ public class PerWorldSettingsService {
     public boolean isEnabled(@Nonnull World world, @Nonnull SlimefunItem item) {
         Validate.notNull(world, "The world cannot be null");
         Validate.notNull(item, "The SlimefunItem cannot be null");
+
+        Island currentIsland = IslandManager.INSTANCE.getCurrentIsland(world);
+        if (currentIsland == null
+                || !currentIsland.flagEnabled(com.molean.isletopia.paper.island.flag.external.Slimefun.class)) {
+            return false;
+        }
 
         Set<String> items = disabledItems.computeIfAbsent(world.getUID(), id -> loadWorldFromConfig(world));
 
@@ -136,6 +146,11 @@ public class PerWorldSettingsService {
      * @return Whether this {@link World} is enabled
      */
     public boolean isWorldEnabled(@Nonnull World world) {
+        Island currentIsland = IslandManager.INSTANCE.getCurrentIsland(world);
+        if (currentIsland == null
+                || !currentIsland.flagEnabled(com.molean.isletopia.paper.island.flag.external.Slimefun.class)) {
+            return false;
+        }
         Validate.notNull(world, "null is not a valid World");
         load(world);
 
@@ -153,6 +168,12 @@ public class PerWorldSettingsService {
      * @return Whether this addon is enabled in that {@link World}
      */
     public boolean isAddonEnabled(@Nonnull World world, @Nonnull SlimefunAddon addon) {
+        Island currentIsland = IslandManager.INSTANCE.getCurrentIsland(world);
+        if (currentIsland == null
+                || !currentIsland.flagEnabled(com.molean.isletopia.paper.island.flag.external.Slimefun.class)) {
+            return false;
+        }
+
         Validate.notNull(world, "World cannot be null");
         Validate.notNull(addon, "Addon cannot be null");
         return isWorldEnabled(world)
@@ -238,7 +259,8 @@ public class PerWorldSettingsService {
                 boolean isAddonDisabled = config.getBoolean(addon + ".enabled");
 
                 if (isAddonDisabled) {
-                    Set<String> blacklist = disabledAddons.computeIfAbsent(plugin, key -> new HashSet<>());
+                    Set<String> blacklist = disabledAddons.computeIfAbsent(
+                            plugin, key -> new java.util.concurrent.CopyOnWriteArraySet<>());
                     blacklist.add(worldName);
                 }
 

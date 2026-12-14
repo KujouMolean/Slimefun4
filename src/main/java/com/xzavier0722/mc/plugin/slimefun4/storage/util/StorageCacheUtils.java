@@ -1,5 +1,6 @@
 package com.xzavier0722.mc.plugin.slimefun4.storage.util;
 
+import com.molean.folia.adapter.SchedulerContext;
 import city.norain.slimefun4.api.menu.UniversalMenu;
 import city.norain.slimefun4.utils.TaskUtil;
 import com.xzavier0722.mc.plugin.slimefun4.storage.callback.IAsyncReadCallback;
@@ -28,7 +29,7 @@ import org.bukkit.block.Block;
  * {@link com.xzavier0722.mc.plugin.slimefun4.storage.controller.BlockDataController#getBlockData}
  */
 public class StorageCacheUtils {
-    private static final Set<ADataContainer> loadingData = new CopyOnWriteArraySet<>();
+    private static final Set<ADataContainer> loadingData = new java.util.concurrent.CopyOnWriteArraySet<>();
 
     @ParametersAreNonnullByDefault
     public static boolean hasSlimefunBlock(Location l) {
@@ -49,13 +50,11 @@ public class StorageCacheUtils {
             return true;
         }
 
-        var block = l.getBlock();
-        if (!Slimefun.getBlockDataService().isTileEntity(block.getType())) {
-            return false;
-        }
-
-        return TaskUtil.runSyncMethod(
-                () -> Slimefun.getBlockDataService().getUniversalDataUUID(block).isPresent());
+        return TaskUtil.runSyncMethod(() -> {
+            var block = l.getBlock();
+            return Slimefun.getBlockDataService().isTileEntity(block.getType())
+                    && Slimefun.getBlockDataService().getUniversalDataUUID(block).isPresent();
+        }, SchedulerContext.of(l));
     }
 
     @ParametersAreNonnullByDefault
@@ -220,7 +219,26 @@ public class StorageCacheUtils {
      */
     @ParametersAreNonnullByDefault
     @Nullable public static SlimefunUniversalBlockData getUniversalBlock(Block block) {
-        return getUniversalBlock(block.getLocation());
+        var byLocation = getUniversalBlock(block.getLocation());
+        if (byLocation != null) {
+            return byLocation;
+        }
+
+        var uuidOpt = io.github.thebusybiscuit.slimefun4.implementation.Slimefun.getBlockDataService()
+                .getUniversalDataUUID(block);
+        if (uuidOpt.isPresent()) {
+            var ubd = getUniversalBlock(uuidOpt.get(), block.getLocation());
+            if (ubd != null) {
+                var sfItem = SlimefunItem.getById(ubd.getSfId());
+                if (sfItem != null && sfItem.isTicking()) {
+                    io.github.thebusybiscuit.slimefun4.implementation.Slimefun.getTickerTask()
+                            .enableTicker(block.getLocation(), ubd.getUUID());
+                }
+            }
+            return ubd;
+        }
+
+        return null;
     }
 
     /**
@@ -263,8 +281,9 @@ public class StorageCacheUtils {
             return getBlock(block.getLocation()).isPendingRemove();
         }
 
-        if (hasUniversalBlock(block.getLocation())) {
-            return getUniversalBlock(block).isPendingRemove();
+        var uniData = getUniversalBlock(block);
+        if (uniData != null) {
+            return uniData.isPendingRemove();
         }
 
         return false;
@@ -330,15 +349,17 @@ public class StorageCacheUtils {
         Slimefun.getDatabaseManager().getBlockDataController().move(data, to);
     }
 
-    public static void executeAfterLoad(ASlimefunDataContainer data, Runnable execute, boolean runOnMainThread) {
+    public static void executeAfterLoad(
+            ASlimefunDataContainer data, Runnable execute, com.molean.folia.adapter.SchedulerContext schedulerContext) {
         if (data instanceof SlimefunBlockData blockData) {
-            executeAfterLoad(blockData, execute, runOnMainThread);
+            executeAfterLoad(blockData, execute, schedulerContext);
         } else if (data instanceof SlimefunUniversalData universalData) {
-            executeAfterLoad(universalData, execute, runOnMainThread);
+            executeAfterLoad(universalData, execute, schedulerContext);
         }
     }
 
-    public static void executeAfterLoad(SlimefunBlockData data, Runnable execute, boolean runOnMainThread) {
+    public static void executeAfterLoad(
+            SlimefunBlockData data, Runnable execute, com.molean.folia.adapter.SchedulerContext context) {
         if (data.isDataLoaded()) {
             execute.run();
             return;
@@ -346,8 +367,8 @@ public class StorageCacheUtils {
 
         Slimefun.getDatabaseManager().getBlockDataController().loadBlockDataAsync(data, new IAsyncReadCallback<>() {
             @Override
-            public boolean runOnMainThread() {
-                return runOnMainThread;
+            public com.molean.folia.adapter.SchedulerContext getContext() {
+                return context;
             }
 
             @Override
@@ -357,7 +378,8 @@ public class StorageCacheUtils {
         });
     }
 
-    public static void executeAfterLoad(SlimefunUniversalData data, Runnable execute, boolean runOnMainThread) {
+    public static void executeAfterLoad(
+            SlimefunUniversalData data, Runnable execute, com.molean.folia.adapter.SchedulerContext context) {
         if (data.isDataLoaded()) {
             execute.run();
             return;
@@ -365,8 +387,8 @@ public class StorageCacheUtils {
 
         Slimefun.getDatabaseManager().getBlockDataController().loadUniversalDataAsync(data, new IAsyncReadCallback<>() {
             @Override
-            public boolean runOnMainThread() {
-                return runOnMainThread;
+            public com.molean.folia.adapter.SchedulerContext getContext() {
+                return context;
             }
 
             @Override

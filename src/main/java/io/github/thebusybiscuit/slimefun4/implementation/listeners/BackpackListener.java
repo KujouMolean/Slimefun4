@@ -1,5 +1,7 @@
 package io.github.thebusybiscuit.slimefun4.implementation.listeners;
 
+import com.molean.folia.adapter.Folia;
+import org.bukkit.event.player.PlayerQuitEvent;
 import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
 import io.github.thebusybiscuit.slimefun4.api.player.PlayerBackpack;
 import io.github.thebusybiscuit.slimefun4.api.player.PlayerProfile;
@@ -50,10 +52,16 @@ import org.bukkit.inventory.ItemStack;
  *
  */
 public class BackpackListener implements Listener {
+    @EventHandler
+    public void onQuit(PlayerQuitEvent event) {
+        openingPlayers.remove(event.getPlayer().getUniqueId());
+    }
+
     // Stores the player uuid maps to the opening backpack uuid
-    private final Set<UUID> openingPlayers = new HashSet<>();
-    private final Map<UUID, UUID> backpacks = new HashMap<>();
-    private final Map<UUID, SlimefunBackpack> backpackInstances = new HashMap<>();
+    private final Set<UUID> openingPlayers = java.util.Collections.synchronizedSet(new HashSet<>());
+    private final Map<UUID, UUID> backpacks = java.util.Collections.synchronizedMap(new HashMap<>());
+    private final Map<UUID, SlimefunBackpack> backpackInstances =
+            java.util.Collections.synchronizedMap(new HashMap<>());
 
     public void register(@Nonnull Slimefun plugin) {
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
@@ -256,8 +264,8 @@ public class BackpackListener implements Listener {
             return;
         }
         PlayerBackpack.getAsync(item)
-                .whenCompleteAsync(
-                        (bp, ex) -> {
+                .whenCompleteAsync((bp, ex) -> Folia.runSync(
+                        () -> {
                             openingPlayers.remove(p.getUniqueId());
                             if (ex != null) {
                                 Slimefun.logger()
@@ -279,6 +287,6 @@ public class BackpackListener implements Listener {
                             backpacks.put(p.getUniqueId(), bp.getUniqueId());
                             backpackInstances.put(p.getUniqueId(), backpackItem);
                         },
-                        ThreadUtils.getMainThreadExecutor());
+                        p));
     }
 }

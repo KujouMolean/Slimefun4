@@ -1,5 +1,18 @@
 package io.github.thebusybiscuit.slimefun4.implementation.tasks;
 
+import io.github.thebusybiscuit.slimefun4.utils.ParticleUtil;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Predicate;
+import lombok.Data;
+import lombok.Getter;
+import net.kyori.adventure.text.Component;
+import net.kyori.adventure.text.event.ClickEvent;
+import net.kyori.adventure.text.format.TextColor;
+import org.bukkit.Bukkit;
+import org.bukkit.entity.Player;
+import java.util.LinkedHashMap;
+import java.util.List;
+import com.molean.folia.adapter.Folia;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.ASlimefunDataContainer;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunBlockData;
 import com.xzavier0722.mc.plugin.slimefun4.storage.controller.SlimefunUniversalData;
@@ -11,43 +24,24 @@ import io.github.thebusybiscuit.slimefun4.api.ErrorReport;
 import io.github.thebusybiscuit.slimefun4.api.items.SlimefunItem;
 import io.github.thebusybiscuit.slimefun4.core.ticker.TickLocation;
 import io.github.thebusybiscuit.slimefun4.implementation.Slimefun;
-import io.github.thebusybiscuit.slimefun4.utils.ParticleUtil;
+import io.papermc.paper.threadedregions.scheduler.ScheduledTask;
 import java.util.Collections;
-import java.util.Deque;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ConcurrentLinkedDeque;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.stream.Collectors;
 import javax.annotation.Nonnull;
 import javax.annotation.Nullable;
 import javax.annotation.ParametersAreNonnullByDefault;
-import lombok.Data;
-import lombok.Getter;
 import lombok.Setter;
 import me.mrCookieSlime.Slimefun.Objects.handlers.BlockTicker;
-import net.kyori.adventure.text.Component;
-import net.kyori.adventure.text.event.ClickEvent;
-import net.kyori.adventure.text.format.TextColor;
 import org.apache.commons.lang.Validate;
-import org.bukkit.Bukkit;
 import org.bukkit.Chunk;
 import org.bukkit.Location;
-import org.bukkit.entity.Player;
-import org.bukkit.scheduler.BukkitScheduler;
-import org.jetbrains.annotations.ApiStatus.Internal;
+import org.bukkit.World;
 
 /**
  * The {@link TickerTask} is responsible for ticking every {@link BlockTicker},
@@ -58,7 +52,6 @@ import org.jetbrains.annotations.ApiStatus.Internal;
  * @see BlockTicker
  *
  */
-@Getter
 public class TickerTask implements Runnable {
 
     /**
@@ -68,55 +61,55 @@ public class TickerTask implements Runnable {
     private final Map<ChunkPosition, Set<TickLocation>> tickingLocations = new ConcurrentHashMap<>();
 
     /**
+     * The same chunks as {@link #tickingLocations}, spread over the configured ticker delay.
+     * Every bucket is processed in a different server tick to avoid concentrated region scheduler load.
+     */
+    private volatile java.util.List<java.util.Set<ChunkPosition>> tickingBuckets = java.util.List.of();
+
+    private final Map<ChunkPosition, Integer> chunkBuckets = new ConcurrentHashMap<>();
+    private final Map<ChunkPosition, Long> locationCosts = new ConcurrentHashMap<>();
+    private final java.util.Set<BlockTicker> cycleTickers = ConcurrentHashMap.newKeySet();
+    private final java.util.Set<ChunkPosition> pendingChunkSet = new java.util.HashSet<>();
+    private final Map<ChunkPosition, java.util.ArrayDeque<TickLocation>> pendingLocations = new ConcurrentHashMap<>();
+    private final Map<ChunkPosition, ChunkDispatch> runningChunks = new ConcurrentHashMap<>();
+
+    /**
      * This Map tracks how many bugs have occurred in a given Location .
      * If too many bugs happen, we delete that Location.
      */
     private final Map<BlockPosition, Integer> bugs = new ConcurrentHashMap<>();
 
-    private int count = 0;
+    private volatile int tickRate = 1;
+    private volatile int requestedTickRate = 1;
+    private static final int PAGE_SIZE = 10;
+    private final Map<TickLocation, WaitingEntry> frozen = new LinkedHashMap<>();
+    private final Set<TickLocation> stepping = ConcurrentHashMap.newKeySet();
+    private volatile List<WaitingEntry> waiting = List.of();
+    @Getter
+    private volatile boolean tickFreeze;
+    private volatile Predicate<WaitingEntry> tickFreezePredicate;
 
-    /**
-     * -- GETTER --
-     *  This returns the delay between ticks
-     *
-     * @return The tick delay
-     */
-    @Setter
-    private int tickRate;
+    public void setTickRate(int rate) {
+        requestedTickRate = Math.max(1, rate);
+    }
 
-    private boolean halted = false;
-    private boolean running = false;
-
-    @Setter
-    private volatile boolean paused = false;
-
-    private final Deque<WaitingEntry> waiting = new ConcurrentLinkedDeque<>();
-
-    private final ExecutorService tickExecutor =
-            Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "Slimefun - Ticker Thread"));
-
-    /**
-     * @see #stepTo(WaitingEntry, boolean)
-     */
-    private final ExecutorService operateExecutor =
-            Executors.newSingleThreadExecutor(runnable -> new Thread(runnable, "Slimefun - Ticker Operation Thread"));
-
-    /**
-     * 防抖
-     * 表示是否有一段步进任务已在 {@link #operateExecutor} 上跑。见 {@link #stepTo}。
-     */
-    private final AtomicBoolean stepping = new AtomicBoolean(false);
-
-    private final int PAGE_SIZE = 10;
-
-    @Setter
-    private volatile boolean tickFreeze = false;
-
-    // false -> 不暂停， true -> 暂停
-    private volatile Predicate<WaitingEntry> tickFreezePredicate = entry -> false;
+    public void setTickFreeze(boolean value) {
+        tickFreeze = value;
+    }
 
     public void setTickFreezePredicate(Predicate<WaitingEntry> predicate) {
-        this.tickFreezePredicate = predicate != null ? predicate : entry -> false;
+        tickFreezePredicate = predicate;
+    }
+
+    private synchronized void stepTo(WaitingEntry target, boolean inclusive) {
+        if (!tickFreeze || !waiting.contains(target)) return;
+        for (var entry : frozen.entrySet()) {
+            if (entry.getValue() == target) {
+                if (inclusive) stepping.add(entry.getKey());
+                break;
+            }
+            stepping.add(entry.getKey());
+        }
     }
 
     @Data
@@ -137,6 +130,15 @@ public class TickerTask implements Runnable {
         }
     }
 
+
+    private int currentBucket = 0;
+    private java.util.ArrayDeque<ChunkPosition> pendingChunks = new java.util.ArrayDeque<>();
+    private boolean halted = false;
+    private final java.util.concurrent.atomic.AtomicBoolean running = new java.util.concurrent.atomic.AtomicBoolean();
+
+    @Setter
+    private volatile boolean paused = false;
+
     /**
      * This method starts the {@link TickerTask} on an asynchronous schedule.
      *
@@ -144,77 +146,50 @@ public class TickerTask implements Runnable {
      *            The instance of our {@link Slimefun}
      */
     public void start(@Nonnull Slimefun plugin) {
-        this.tickRate = Slimefun.getCfg().getInt("URID.custom-ticker-delay");
+        this.requestedTickRate = this.tickRate = Math.max(1, Slimefun.getCfg().getInt("URID.custom-ticker-delay"));
+        initializeBuckets();
 
-        BukkitScheduler scheduler = plugin.getServer().getScheduler();
-        scheduler.runTaskTimerAsynchronously(plugin, this, 100L, 1);
+        Folia.getScheduler().runTaskTimerAsynchronously(plugin, this, 100L, 1L);
     }
 
     /**
      * This method resets this {@link TickerTask} to run again.
      */
     private void reset() {
-        running = false;
+        running.set(false);
     }
 
     @Override
     public void run() {
-        if (paused || stepping.get()) { // 步过期间不执行
+        if (paused) {
             return;
         }
 
-        if (tickFreeze && !waiting.isEmpty()) {
+        if (!running.compareAndSet(false, true)) {
             return;
         }
-
-        count += 1;
-        if (count < tickRate) {
-            return;
-        }
-        count = 0;
-
-        // If this method is actually still running... DON'T
-        if (running) {
-            return;
-        }
-
-        running = true;
 
         try {
-            flushWaitingEntries(); // 上轮 tick freeze 没执行的
+            releaseFinishedChunks();
             Slimefun.getProfiler().start();
-            Set<BlockTicker> tickers = new HashSet<>();
 
             // Run our ticker code
             if (!halted) {
-                Set<Map.Entry<ChunkPosition, Set<TickLocation>>> loc;
-
-                synchronized (tickingLocations) {
-                    loc = new HashSet<>(tickingLocations.entrySet());
+                if (tickRate != requestedTickRate && runningChunks.isEmpty()) {
+                    tickRate = requestedTickRate;
+                    initializeBuckets();
                 }
-
-                for (Map.Entry<ChunkPosition, Set<TickLocation>> entry : loc) {
-                    // 将所有机器添加到 waiting queue 中，在这里会检查 tickFreeze
-                    tickChunk(entry.getKey(), tickers, new HashSet<>(entry.getValue()));
+                if (!tickFreeze || !stepping.isEmpty() || waiting.isEmpty()) {
+                    synchronized (this) {
+                        frozen.clear();
+                        runBucket();
+                        waiting = List.copyOf(frozen.values());
+                        stepping.clear();
+                    }
                 }
             }
 
-            // 遍历阶段结束，本轮机器才真正开始执行
-            if (!tickFreeze) {
-                flushWaitingEntries();
-            }
-
-            // Start a new tick cycle for every BlockTicker
-            for (BlockTicker ticker : tickers) {
-                ticker.startNewTick();
-            }
-
-            reset();
             Slimefun.getProfiler().stop();
-
-            if (tickFreeze) {
-                showWaitingList();
-            }
         } catch (Exception | LinkageError x) {
             Slimefun.logger()
                     .log(
@@ -222,252 +197,537 @@ public class TickerTask implements Runnable {
                             x,
                             () -> "An Exception was caught while ticking the Block Tickers Task for Slimefun v"
                                     + Slimefun.getVersion());
+        } finally {
             reset();
+        }
+    }
 
-            int discarded = clearWaitingEntries();
-            if (discarded > 0) {
-                Slimefun.logger().log(Level.SEVERE, "有 " + discarded + " 个机器未能成功 Tick，已从待执行队列丢弃");
+    private void runBucket() {
+        java.util.ArrayDeque<ChunkPosition> work = pollBucketWork();
+        java.util.Map<ChunkPosition, java.util.ArrayDeque<TickLocation>> remainingLocations =
+                new java.util.LinkedHashMap<>();
+        java.util.Map<String, Long> tickCosts = new java.util.HashMap<>();
+        java.util.Set<String> blockedWorlds = new java.util.HashSet<>();
+
+        while (!work.isEmpty()) {
+            ChunkPosition chunk = work.removeFirst();
+            Set<TickLocation> currentLocations = tickingLocations.get(chunk);
+
+            if (currentLocations == null || currentLocations.isEmpty()) {
+                removeChunk(chunk);
+                continue;
             }
+
+            if (!chunk.isLoaded()) {
+                continue;
+            }
+
+            java.util.ArrayDeque<TickLocation> locations = pollTickLocations(chunk, currentLocations);
+            if (locations.isEmpty()) {
+                continue;
+            }
+
+            org.bukkit.World world = chunk.getWorld();
+            String worldKey = getWorldKey(world);
+            long budget = getTickerBudgetNanos(world);
+
+            ChunkDispatch dispatch = new ChunkDispatch(world);
+            if (blockedWorlds.contains(worldKey) || runningChunks.putIfAbsent(chunk, dispatch) != null) {
+                deferChunk(chunk, locations, remainingLocations);
+                continue;
+            }
+
+            java.util.ArrayDeque<TickLocation> delayedLocations = new java.util.ArrayDeque<>();
+            java.util.List<TickAction> actions = new java.util.ArrayList<>();
+            boolean scheduled = false;
+
+            try {
+                while (!locations.isEmpty()) {
+                    TickLocation tickLocation = locations.removeFirst();
+                    if (!isTickLocationStillEnabled(chunk, tickLocation)) {
+                        continue;
+                    }
+
+                    long estimatedCost = getEstimatedLocationCost(chunk);
+                    if (!tryReserveWorldCost(tickCosts, worldKey, estimatedCost, budget)) {
+                        blockedWorlds.add(worldKey);
+                        delayedLocations.add(tickLocation);
+                        delayedLocations.addAll(locations);
+                        break;
+                    }
+
+                    TickAction action = createTickAction(tickLocation);
+                    if (action == null) {
+                        if (frozen.containsKey(tickLocation)) {
+                            delayedLocations.add(tickLocation);
+                        }
+                        releaseWorldCost(tickCosts, worldKey, estimatedCost);
+                    } else {
+                        actions.add(action);
+                    }
+                }
+
+                if (!actions.isEmpty()) {
+                    try {
+                        scheduled = dispatchChunk(chunk, actions, dispatch);
+                        if (!scheduled) {
+                            for (TickAction action : actions) {
+                                delayedLocations.add(action.tickLocation);
+                            }
+                        }
+                    } catch (Exception | LinkageError x) {
+                        for (TickAction action : actions) {
+                            delayedLocations.add(action.tickLocation);
+                        }
+
+                        throw x;
+                    }
+                }
+            } catch (Exception | LinkageError x) {
+                delayedLocations.addAll(locations);
+                Slimefun.logger()
+                        .log(Level.SEVERE, x, () -> "An Exception has occurred while trying to resolve Chunk: " + chunk);
+            } finally {
+                if (!scheduled) {
+                    runningChunks.remove(chunk, dispatch);
+                }
+            }
+
+            if (!delayedLocations.isEmpty()) {
+                deferChunk(chunk, delayedLocations, remainingLocations);
+            }
+        }
+
+        synchronized (tickingLocations) {
+            pendingChunks = new java.util.ArrayDeque<>();
+            pendingChunkSet.clear();
+
+            for (Map.Entry<ChunkPosition, java.util.ArrayDeque<TickLocation>> entry : remainingLocations.entrySet()) {
+                ChunkPosition chunk = entry.getKey();
+                java.util.ArrayDeque<TickLocation> locations = entry.getValue();
+                if (locations != null && !locations.isEmpty() && tickingLocations.containsKey(chunk)) {
+                    pendingChunks.add(chunk);
+                    pendingChunkSet.add(chunk);
+                    pendingLocations.put(chunk, locations);
+                }
+            }
+
+            finishBucket();
+        }
+    }
+
+    private java.util.ArrayDeque<ChunkPosition> pollBucketWork() {
+        synchronized (tickingLocations) {
+            for (ChunkPosition chunk : sortedChunks(tickingBuckets.get(currentBucket))) {
+                if (pendingChunkSet.add(chunk)) {
+                    pendingChunks.add(chunk);
+                }
+            }
+
+            java.util.ArrayDeque<ChunkPosition> work = pendingChunks;
+            pendingChunks = new java.util.ArrayDeque<>();
+            pendingChunkSet.clear();
+            return work;
+        }
+    }
+
+    private java.util.ArrayDeque<ChunkPosition> sortedChunks(Set<ChunkPosition> chunks) {
+        java.util.List<ChunkPosition> sorted = new java.util.ArrayList<>(chunks);
+        sorted.sort((a, b) -> {
+            int world = a.getWorld().getName().compareTo(b.getWorld().getName());
+            if (world != 0) {
+                return world;
+            }
+
+            int x = Integer.compare(a.getX(), b.getX());
+            return x != 0 ? x : Integer.compare(a.getZ(), b.getZ());
+        });
+        return new java.util.ArrayDeque<>(sorted);
+    }
+
+    private java.util.ArrayDeque<TickLocation> pollTickLocations(
+            ChunkPosition chunk, Set<TickLocation> currentLocations) {
+        synchronized (tickingLocations) {
+            java.util.ArrayDeque<TickLocation> pending = pendingLocations.remove(chunk);
+            if (pending != null) {
+                return pending;
+            }
+        }
+
+        return sortedLocations(currentLocations);
+    }
+
+    private java.util.ArrayDeque<TickLocation> sortedLocations(Set<TickLocation> locations) {
+        java.util.List<TickLocation> sorted = new java.util.ArrayList<>(locations);
+        sorted.sort((a, b) -> {
+            BlockPosition aPosition = a.getPosition();
+            BlockPosition bPosition = b.getPosition();
+            int x = Integer.compare(aPosition.getX(), bPosition.getX());
+            if (x != 0) {
+                return x;
+            }
+
+            int y = Integer.compare(aPosition.getY(), bPosition.getY());
+            if (y != 0) {
+                return y;
+            }
+
+            int z = Integer.compare(aPosition.getZ(), bPosition.getZ());
+            if (z != 0) {
+                return z;
+            }
+
+            String aUuid = a.getUuid() == null ? "" : a.getUuid().toString();
+            String bUuid = b.getUuid() == null ? "" : b.getUuid().toString();
+            return aUuid.compareTo(bUuid);
+        });
+        return new java.util.ArrayDeque<>(sorted);
+    }
+
+    private boolean isTickLocationStillEnabled(ChunkPosition chunk, TickLocation tickLocation) {
+        Set<TickLocation> locations = tickingLocations.get(chunk);
+        return locations != null && locations.contains(tickLocation);
+    }
+
+    private void deferChunk(
+            ChunkPosition chunk,
+            java.util.ArrayDeque<TickLocation> locations,
+            java.util.Map<ChunkPosition, java.util.ArrayDeque<TickLocation>> remainingLocations) {
+        remainingLocations.put(chunk, locations);
+    }
+
+    private void finishBucket() {
+        synchronized (tickingLocations) {
+            currentBucket = (currentBucket + 1) % tickRate;
+
+            if (currentBucket == 0) {
+                finishTickerCycle();
+            }
+        }
+    }
+
+    private void finishTickerCycle() {
+        for (BlockTicker ticker : cycleTickers) {
+            ticker.startNewTick();
+        }
+
+        cycleTickers.clear();
+    }
+
+    private void releaseFinishedChunks() {
+        for (Map.Entry<ChunkPosition, ChunkDispatch> entry : runningChunks.entrySet()) {
+            ScheduledTask task = entry.getValue().task;
+            if (task == null) {
+                // Submission may still be publishing the handle; it is not a completed dispatch.
+                continue;
+            }
+
+            ScheduledTask.ExecutionState state = task.getExecutionState();
+            if (state == ScheduledTask.ExecutionState.FINISHED || state == ScheduledTask.ExecutionState.CANCELLED) {
+                // An unloaded-chunk skip or cancellation can finish without invoking our callback.
+                runningChunks.remove(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    private static final class ChunkDispatch {
+        // ChunkPosition weakly references its world and uses its hash. Keep that key stable until cleanup.
+        private final World world;
+        private volatile ScheduledTask task;
+
+        private ChunkDispatch(World world) {
+            this.world = world;
         }
     }
 
     @ParametersAreNonnullByDefault
-    private void tickChunk(ChunkPosition chunk, Set<BlockTicker> tickers, Set<TickLocation> locations) {
-        // Only continue if the Chunk is actually loaded
-        if (!chunk.isLoaded()) return;
+    private boolean dispatchChunk(ChunkPosition chunk, java.util.List<TickAction> actions, ChunkDispatch dispatch) {
+        Location schedulerLocation = actions.get(0).location;
 
-        try {
-            for (TickLocation l : locations) {
-                if (l.isUniversal()) {
-                    tickUniversalLocation(l.getUuid(), l.getLocation(), tickers);
-                } else {
-                    tickLocation(tickers, l.getLocation());
-                }
-            }
-        } catch (ArrayIndexOutOfBoundsException | NumberFormatException x) {
-            Slimefun.logger()
-                    .log(Level.SEVERE, x, () -> "An Exception has occurred while trying to resolve Chunk: " + chunk);
-        }
+        dispatch.task = Folia.getScheduler().runTaskLater(
+                Slimefun.instance(),
+                schedulerLocation,
+                () -> {
+                    long start = System.nanoTime();
+                    try {
+                        if (chunk.isLoaded()) {
+                            for (TickAction action : actions) {
+                                action.tick();
+                            }
+                        }
+                    } finally {
+                        try {
+                            long elapsed = System.nanoTime() - start;
+                            recordChunkCost(chunk, elapsed, actions.size());
+                        } finally {
+                            runningChunks.remove(chunk, dispatch);
+                        }
+                    }
+                },
+                1L);
+        return dispatch.task != null;
     }
 
-    private void tickLocation(@Nonnull Set<BlockTicker> tickers, @Nonnull Location l) {
+    @Nullable private TickAction createTickAction(@Nonnull TickLocation tickLocation) {
+        return tickLocation.isUniversal()
+                ? createUniversalTickAction(tickLocation, tickLocation.getUuid(), tickLocation.getLocation())
+                : createTickAction(tickLocation, tickLocation.getLocation());
+    }
+
+    @Nullable private TickAction createTickAction(@Nonnull TickLocation tickLocation, @Nonnull Location l) {
         var blockData = StorageCacheUtils.getBlock(l);
         if (blockData == null || !blockData.isDataLoaded() || blockData.isPendingRemove()) {
-            return;
+            return null;
         }
 
         SlimefunItem item = SlimefunItem.getById(blockData.getSfId());
-        if (item != null && item.getBlockTicker() != null && !item.isDisabledIn(l.getWorld())) {
-            enqueueTick(l, item, blockData, tickers);
+        if (item == null || item.getBlockTicker() == null || item.isDisabledIn(l.getWorld())) {
+            return null;
+        }
+
+        try {
+            return createTickAction(tickLocation, l, item, blockData);
+        } catch (Exception x) {
+            reportErrors(l, item, x);
+            return null;
         }
     }
 
-    @ParametersAreNonnullByDefault
-    private void tickUniversalLocation(UUID uuid, Location l, @Nonnull Set<BlockTicker> tickers) {
+    @Nullable private TickAction createUniversalTickAction(
+            TickLocation tickLocation, UUID uuid, @Nonnull Location l) {
         var data = StorageCacheUtils.getUniversalBlock(uuid);
-        var item = SlimefunItem.getById(data.getSfId());
-        if (item != null && item.getBlockTicker() != null && !item.isDisabledIn(l.getWorld())) {
-            enqueueTick(l, item, data, tickers);
+        if (data == null || !data.isDataLoaded()) {
+            return null;
         }
-    }
 
-    /**
-     * 放入 waiting
-     * 真正的执行在 {@link #flushWaitingEntries()}。
-     */
-    @ParametersAreNonnullByDefault
-    private void enqueueTick(Location l, SlimefunItem item, ASlimefunDataContainer data, Set<BlockTicker> tickers) {
+        SlimefunItem item = SlimefunItem.getById(data.getSfId());
+        if (item == null || item.getBlockTicker() == null || item.isDisabledIn(l.getWorld())) {
+            return null;
+        }
+
         try {
-            boolean sync = item.getBlockTicker().isSynchronized();
-
-            item.getBlockTicker().update();
-            waiting.add(new WaitingEntry(l, item, data, sync));
-
-            tickers.add(item.getBlockTicker());
-        } catch (Exception | LinkageError x) {
+            return createTickAction(tickLocation, l, item, data);
+        } catch (Exception x) {
             reportErrors(l, item, x);
+            return null;
         }
-    }
-
-    private void timedTickBlock(boolean checkTickFreeze) {
-        if (checkTickFreeze && tickFreeze) return;
-
-        WaitingEntry entry = waiting.poll();
-        if (entry == null) return;
-
-        if (checkTickFreeze && tickFreezePredicate.test(entry)) {
-            waiting.addFirst(entry);
-            tickFreeze = true;
-            return;
-        }
-
-        timedTickBlock(entry);
-    }
-
-    /**
-     * 执行堆积 waiting 的全部 tick 任务
-     */
-    private void flushWaitingEntries() {
-        while (!waiting.isEmpty() && !tickFreeze) {
-            timedTickBlock(true);
-        }
-    }
-
-    /**
-     * {@link ClickEvent#callback} 会运行在主线程上，步过/运行到 操作可能导致阻塞主线程
-     * 使用 {@code operateExecutor} 避免阻塞主线程
-     */
-    private void stepTo(WaitingEntry target, boolean inclusive) {
-        // 防抖：禁止两段步进同时跑
-        if (!stepping.compareAndSet(false, true)) {
-            return;
-        }
-
-        try {
-            operateExecutor.execute(() -> {
-                try {
-                    while (true) {
-                        WaitingEntry head = waiting.peek();
-
-                        // 队列已空，或者队首已经越过目标（被别的线程推进过），就收手
-                        if (head == null || (inclusive ? head.id > target.id : head.id >= target.id)) {
-                            break;
-                        }
-
-                        timedTickBlock(false);
-                    }
-                } finally {
-                    stepping.set(false);
-                    showWaitingList();
-                }
-            });
-        } catch (RejectedExecutionException x) {
-            stepping.set(false);
-            Slimefun.logger().log(Level.SEVERE, x, () -> "Operate Executor 不可用，无法步进");
-        }
-    }
-
-    private int clearWaitingEntries() {
-        int discarded = waiting.size();
-        waiting.clear();
-        return discarded;
-    }
-
-    /**
-     * 无论是否 tickFreeze，都会调用到此方法
-     */
-    private void timedTickBlock(WaitingEntry entry) {
-        boolean profiling = Slimefun.getProfiler().isProfiling();
-        timedTickBlock(entry, 10, TimeUnit.SECONDS, profiling); // default timeout
     }
 
     @ParametersAreNonnullByDefault
-    private void timedTickBlock(WaitingEntry entry, long timeout, TimeUnit timeUnit, boolean profiling) {
-        if (entry.data.isPendingRemove()) return; // waiting 期间机器可能会被拆除
+    private TickAction createTickAction(
+            TickLocation tickLocation, Location l, SlimefunItem item, ASlimefunDataContainer data) {
+        BlockTicker ticker = item.getBlockTicker();
 
-        Location l = entry.location;
-        SlimefunItem item = entry.item;
+        // Freeze before profiling or dispatch. A step still runs on the owning Folia region.
+        var predicate = tickFreezePredicate;
+        if ((tickFreeze || predicate != null) && !stepping.remove(tickLocation)) {
+            WaitingEntry entry = new WaitingEntry(l, item, data, ticker.isSynchronized());
+            if (tickFreeze || (predicate != null && predicate.test(entry))) {
+                tickFreeze = true;
+                frozen.put(tickLocation, entry);
+                return null;
+            }
+        }
 
-        if (entry.isSync()) {
+        if (ticker.isSynchronized()) {
             Slimefun.getProfiler().scheduleEntries(1);
-            Slimefun.runSync(() -> {
-                long timestamp = profiling ? System.nanoTime() : 0;
-                try {
-                    // Bukkit 自带的 Watchdog 会检测超时，不需要我们处理
-                    tickBlock(entry);
-                } catch (Exception | LinkageError x) {
-                    reportErrors(l, item, x);
-                } finally {
-                    if (profiling) {
-                        Slimefun.getProfiler().closeEntry(l, item, timestamp);
-                    }
-                }
-            });
+            ticker.update();
+            cycleTickers.add(ticker);
+            return new TickAction(tickLocation, l, item, data, 0L, true, true);
         } else {
-            long timestamp = profiling ? Slimefun.getProfiler().newEntry() : 0;
-
-            try {
-                CompletableFuture.runAsync(() -> tickBlock(entry), tickExecutor).get(timeout, timeUnit);
-            } catch (TimeoutException e) {
-                reportTimeout(l, item, timeout, timeUnit, e);
-            } catch (Exception | LinkageError x) {
-                reportErrors(l, item, x);
-            } finally {
-                if (profiling) {
-                    Slimefun.getProfiler().closeEntry(l, item, timestamp);
-                }
-            }
+            long timestamp = Slimefun.getProfiler().newEntry();
+            ticker.update();
+            cycleTickers.add(ticker);
+            return new TickAction(tickLocation, l, item, data, timestamp, false, false);
         }
     }
 
-    @Internal
-    @ParametersAreNonnullByDefault
-    private void tickBlock(WaitingEntry entry) {
-        Location l = entry.location;
-        SlimefunItem item = entry.item;
-        ASlimefunDataContainer data = entry.data;
-        if (item.getBlockTicker().isUniversal()) {
-            if (data instanceof SlimefunUniversalData universalData) {
-                item.getBlockTicker().tick(l.getBlock(), item, universalData);
-            } else {
-                throw new IllegalStateException("BlockTicker is universal but item is non-universal!");
-            }
-        } else {
-            if (data instanceof SlimefunBlockData blockData) {
-                item.getBlockTicker().tick(l.getBlock(), item, blockData);
-            } else {
-                throw new IllegalStateException("BlockTicker is non-universal but item is universal!");
-            }
-        }
+    /**
+     * Returns the per-world Slimefun ticker budget in milliseconds.
+     * Override or replace this method to bind the budget to an external policy.
+     */
+    protected double getTickerBudget(org.bukkit.World world) {
+        return 25.0D;
     }
 
-    @ParametersAreNonnullByDefault
-    private void timedTickBlock(WaitingEntry entry, long timeout, TimeUnit timeUnit) {
-        if (entry.data.isPendingRemove()) return; // waiting 期间机器可能会被拆除
-
-        Location l = entry.location;
-        SlimefunItem item = entry.item;
-
+    private long getTickerBudgetNanos(org.bukkit.World world) {
+        double budget;
         try {
-            if (entry.isSync()) {
-                // Bukkit 自带的 Watchdog 会检测超时，不需要我们处理
-                tickBlock(entry);
-            } else {
-                CompletableFuture.runAsync(
-                                () -> {
-                                    tickBlock(entry);
-                                },
-                                tickExecutor)
-                        .get(timeout, timeUnit);
+            budget = getTickerBudget(world);
+        } catch (Exception | LinkageError x) {
+            Slimefun.logger().log(Level.WARNING, x, () -> "Failed to resolve Slimefun ticker budget for world: " + world.getName());
+            budget = 25.0D;
+        }
+
+        if (!Double.isFinite(budget) || budget <= 0.0D) {
+            budget = 25.0D;
+        }
+
+        return Math.max(1L, (long) (budget * 1_000_000.0D));
+    }
+
+    private String getWorldKey(org.bukkit.World world) {
+        return world.getUID().toString();
+    }
+
+    private long getEstimatedLocationCost(ChunkPosition chunk) {
+        return locationCosts.getOrDefault(chunk, 50_000L);
+    }
+
+    private boolean tryReserveWorldCost(java.util.Map<String, Long> tickCosts, String worldKey, long cost, long budget) {
+        long current = tickCosts.getOrDefault(worldKey, 0L);
+        if (current > 0L && current + cost > budget) {
+            return false;
+        }
+
+        tickCosts.put(worldKey, current + cost);
+        return true;
+    }
+
+    private void releaseWorldCost(java.util.Map<String, Long> tickCosts, String worldKey, long cost) {
+        tickCosts.computeIfPresent(worldKey, (key, current) -> Math.max(0L, current - cost));
+    }
+
+    private void recordChunkCost(ChunkPosition chunk, long elapsed, int locations) {
+        long elapsedPerLocation = elapsed / Math.max(1, locations);
+        locationCosts.merge(chunk, Math.max(1L, elapsedPerLocation), (previous, current) -> (previous * 3L + current) / 4L);
+    }
+
+    private void initializeBuckets() {
+        java.util.List<java.util.Set<ChunkPosition>> buckets = new java.util.ArrayList<>(tickRate);
+        for (int i = 0; i < tickRate; i++) {
+            buckets.add(ConcurrentHashMap.newKeySet());
+        }
+
+        synchronized (tickingLocations) {
+            tickingBuckets = buckets;
+            chunkBuckets.clear();
+            currentBucket = 0;
+            pendingChunks = new java.util.ArrayDeque<>();
+            pendingChunkSet.clear();
+            pendingLocations.clear();
+
+            for (ChunkPosition chunk : tickingLocations.keySet()) {
+                addChunkToBucket(chunk);
             }
-        } catch (TimeoutException e) {
-            reportTimeout(l, item, timeout, timeUnit, e);
+        }
+    }
+
+    private void initializeBucketsIfNeeded() {
+        if (tickingBuckets.isEmpty()) {
+            initializeBuckets();
+        }
+    }
+
+    private int getLightestBucket() {
+        java.util.List<java.util.Set<ChunkPosition>> buckets = tickingBuckets;
+        int bucket = 0;
+        int size = Integer.MAX_VALUE;
+
+        for (int i = 0; i < buckets.size(); i++) {
+            int current = 0;
+            for (ChunkPosition chunk : buckets.get(i)) {
+                Set<TickLocation> locations = tickingLocations.get(chunk);
+                current += locations == null ? 0 : locations.size();
+            }
+
+            if (current < size) {
+                bucket = i;
+                size = current;
+            }
+        }
+
+        return bucket;
+    }
+
+    private void addChunkToBucket(ChunkPosition chunk) {
+        if (chunkBuckets.containsKey(chunk)) {
+            return;
+        }
+
+        int bucket = getLightestBucket();
+        tickingBuckets.get(bucket).add(chunk);
+        chunkBuckets.put(chunk, bucket);
+    }
+
+    private void removeChunk(ChunkPosition chunk) {
+        synchronized (tickingLocations) {
+            Integer bucket = chunkBuckets.remove(chunk);
+            if (bucket != null && bucket >= 0 && bucket < tickingBuckets.size()) {
+                tickingBuckets.get(bucket).remove(chunk);
+            }
+
+            tickingLocations.remove(chunk);
+            locationCosts.remove(chunk);
+            pendingLocations.remove(chunk);
+
+            if (pendingChunkSet.remove(chunk)) {
+                pendingChunks.remove(chunk);
+            }
+        }
+    }
+
+    private final class TickAction {
+
+        private final TickLocation tickLocation;
+        private final Location location;
+        private final SlimefunItem item;
+        private final ASlimefunDataContainer data;
+        private final long timestamp;
+        private final boolean synchronizedTicker;
+        private final boolean skipPendingRemove;
+
+        private TickAction(
+                TickLocation tickLocation,
+                Location location,
+                SlimefunItem item,
+                ASlimefunDataContainer data,
+                long timestamp,
+                boolean synchronizedTicker,
+                boolean skipPendingRemove) {
+            this.tickLocation = tickLocation;
+            this.location = location;
+            this.item = item;
+            this.data = data;
+            this.timestamp = timestamp;
+            this.synchronizedTicker = synchronizedTicker;
+            this.skipPendingRemove = skipPendingRemove;
+        }
+
+        private void tick() {
+            if (skipPendingRemove && data.isPendingRemove()) {
+                return;
+            }
+
+            if (synchronizedTicker) {
+                tickBlock(location, item, data, System.nanoTime());
+            } else {
+                tickBlock(location, item, data, timestamp);
+            }
+        }
+    }
+
+    @ParametersAreNonnullByDefault
+    private void tickBlock(Location l, SlimefunItem item, ASlimefunDataContainer data, long timestamp) {
+        try {
+            if (item.getBlockTicker().isUniversal()) {
+                if (data instanceof SlimefunUniversalData universalData) {
+                    item.getBlockTicker().tick(l.getBlock(), item, universalData);
+                } else {
+                    throw new IllegalStateException("BlockTicker is universal but item is non-universal!");
+                }
+            } else {
+                if (data instanceof SlimefunBlockData blockData) {
+                    item.getBlockTicker().tick(l.getBlock(), item, blockData);
+                } else {
+                    throw new IllegalStateException("BlockTicker is non-universal but item is universal!");
+                }
+            }
         } catch (Exception | LinkageError x) {
             reportErrors(l, item, x);
+        } finally {
+            Slimefun.getProfiler().closeEntry(l, item, timestamp);
         }
-    }
-
-    public static String getChineseTimeUnit(TimeUnit unit) {
-        return switch (unit) {
-            case NANOSECONDS -> "纳秒";
-            case MICROSECONDS -> "微秒";
-            case MILLISECONDS -> "毫秒";
-            case SECONDS -> "秒";
-            case MINUTES -> "分钟";
-            case HOURS -> "小时";
-            case DAYS -> "天";
-        };
-    }
-
-    private void reportTimeout(Location l, SlimefunItem item, long timeout, TimeUnit timeUnit, TimeoutException e) {
-        Slimefun.logger().log(Level.SEVERE, "World: {0} X: {1} Y: {2} Z: {3} ({4})", new Object[] {
-            l.getWorld().getName(), l.getBlockX(), l.getBlockY(), l.getBlockZ(), item.getId()
-        });
-        Slimefun.logger()
-                .log(
-                        Level.SEVERE,
-                        "该方块对应的机器在上一个 Tick 中运行超过 " + timeout + getChineseTimeUnit(timeUnit) + "，可能会导致粘液刻严重被拖慢！");
-        reportErrors(l, item, e);
     }
 
     @ParametersAreNonnullByDefault
@@ -495,8 +755,21 @@ public class TickerTask implements Runnable {
         }
     }
 
+    public boolean isHalted() {
+        return halted;
+    }
+
     public void halt() {
         halted = true;
+    }
+
+    /**
+     * This returns the delay between ticks
+     *
+     * @return The tick delay
+     */
+    public int getTickRate() {
+        return tickRate;
     }
 
     /**
@@ -582,6 +855,8 @@ public class TickerTask implements Runnable {
         Validate.notNull(l, "Location cannot be null!");
 
         synchronized (tickingLocations) {
+            initializeBucketsIfNeeded();
+
             ChunkPosition chunk = new ChunkPosition(l.getWorld(), l.getBlockX() >> 4, l.getBlockZ() >> 4);
             final var tickPosition = uuid == null
                     ? new TickLocation(new BlockPosition(l))
@@ -605,6 +880,8 @@ public class TickerTask implements Runnable {
             } else {
                 newValue.add(tickPosition);
             }
+
+            addChunkToBucket(chunk);
         }
     }
 
@@ -626,7 +903,7 @@ public class TickerTask implements Runnable {
                 locations.removeIf(tk -> l.equals(tk.getLocation()));
 
                 if (locations.isEmpty()) {
-                    tickingLocations.remove(chunk);
+                    removeChunk(chunk);
                 }
             }
         }
@@ -646,19 +923,18 @@ public class TickerTask implements Runnable {
         Validate.notNull(uuid, "Universal Data ID cannot be null!");
 
         synchronized (tickingLocations) {
-            // 顺手清掉被搬空的 Set
-            var iterator = tickingLocations.entrySet().iterator();
-            while (iterator.hasNext()) {
-                Map.Entry<ChunkPosition, Set<TickLocation>> entry = iterator.next();
-                entry.getValue().removeIf(tk -> uuid.equals(tk.getUuid()));
+            Set<Map.Entry<ChunkPosition, Set<TickLocation>>> entries = new HashSet<>(tickingLocations.entrySet());
 
-                if (entry.getValue().isEmpty()) {
-                    iterator.remove();
+            for (Map.Entry<ChunkPosition, Set<TickLocation>> entry : entries) {
+                Set<TickLocation> locations = entry.getValue();
+                locations.removeIf(tk -> uuid.equals(tk.getUuid()));
+
+                if (locations.isEmpty()) {
+                    removeChunk(entry.getKey());
                 }
             }
         }
     }
-
     public void showWaitingList() {
         showWaitingList(1);
     }
